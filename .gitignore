@@ -1,0 +1,10 @@
+/build/
+/dist/
+*.ipa
+*.app/
+*.dylib
+*.zip
+*.log
+__pycache__/
+.DS_Store
+.env

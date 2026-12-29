@@ -1,0 +1,260 @@
+diff --git a/engine/modules/core_keychain.c b/engine/modules/core_keychain.c
+index e76334e..4dfe92d 100644
+--- a/engine/modules/core_keychain.c
++++ b/engine/modules/core_keychain.c
+@@ -1,20 +1,162 @@
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <Security/Security.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
+ #include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
+ #define DYLD_INTERPOSE(_replacement, _replacee) \
+    __attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
+    __attribute__((section("__DATA,__interpose"))) = { (const void*)(unsigned long)&_replacement, (const void*)(unsigned long)&_replacee };
+ 
+ static CFMutableDictionaryRef s_keychain_dict = NULL;
++static int s_keychain_loaded = 0;
+ static pthread_mutex_t s_keychain_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+ 
+-static const void *get_key(CFDictionaryRef dict) {
+-    if (!dict) return CFSTR("default");
++static void mkdir_p(const char *dir) {
++    char tmp[PATH_MAX];
++    size_t len = strlen(dir);
++    if (len == 0 || len >= sizeof(tmp)) return;
++    memcpy(tmp, dir, len + 1);
++    for (char *p = tmp + 1; *p; p++) {
++        if (*p == '/') {
++            *p = '\0';
++            mkdir(tmp, 0700);
++            *p = '/';
++        }
++    }
++    mkdir(tmp, 0700);
++}
++
++static int get_store_path(char *out, size_t out_sz) {
++    char dir[PATH_MAX];
++    const char *fixed = getenv("CFFIXED_USER_HOME");
++    if (fixed && fixed[0]) {
++        snprintf(dir, sizeof(dir), "%s/Library/Application Support", fixed);
++    } else {
++        const char *home = getenv("HOME");
++        if (!home || !home[0]) return 0;
++        char bid[256] = "com.catalyst.game";
++        CFBundleRef mb = CFBundleGetMainBundle();
++        CFStringRef cf_bid = mb ? CFBundleGetIdentifier(mb) : NULL;
++        if (cf_bid) {
++            CFStringGetCString(cf_bid, bid, sizeof(bid), kCFStringEncodingUTF8);
++        }
++        snprintf(dir, sizeof(dir), "%s/Library/Containers/%s/Data/Library/Application Support", home, bid);
++    }
++    mkdir_p(dir);
++    int n = snprintf(out, out_sz, "%s/ipa2mac_keychain.plist", dir);
++    return n > 0 && (size_t)n < out_sz;
++}
++
++static int is_plist_value(CFTypeRef val) {
++    if (!val) return 0;
++    CFTypeID t = CFGetTypeID(val);
++    return t == CFDataGetTypeID() || t == CFStringGetTypeID() || t == CFNumberGetTypeID() ||
++           t == CFBooleanGetTypeID() || t == CFDateGetTypeID() || t == CFArrayGetTypeID() ||
++           t == CFDictionaryGetTypeID();
++}
++
++static void copy_plist_entry(const void *key, const void *value, void *ctx) {
++    if (key && CFGetTypeID(key) == CFStringGetTypeID() && is_plist_value(value)) {
++        CFDictionarySetValue((CFMutableDictionaryRef)ctx, key, value);
++    }
++}
++
++static void load_keychain_locked(void) {
++    if (s_keychain_loaded) return;
++    s_keychain_loaded = 1;
++    s_keychain_dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++
++    char path[PATH_MAX];
++    if (!get_store_path(path, sizeof(path))) return;
++    FILE *fp = fopen(path, "rb");
++    if (!fp) return;
++    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return; }
++    long sz = ftell(fp);
++    if (sz <= 0 || sz > 16 * 1024 * 1024) { fclose(fp); return; }
++    rewind(fp);
++    UInt8 *buf = (UInt8 *)malloc((size_t)sz);
++    if (!buf) { fclose(fp); return; }
++    size_t rd = fread(buf, 1, (size_t)sz, fp);
++    fclose(fp);
++    if (rd != (size_t)sz) { free(buf); return; }
++
++    CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, buf, (CFIndex)rd, kCFAllocatorNull);
++    if (data) {
++        CFPropertyListRef plist = CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListMutableContainers, NULL, NULL);
++        if (plist) {
++            if (CFGetTypeID(plist) == CFDictionaryGetTypeID()) {
++                CFRelease(s_keychain_dict);
++                s_keychain_dict = (CFMutableDictionaryRef)plist;
++            } else {
++                CFRelease(plist);
++            }
++        }
++        CFRelease(data);
++    }
++    free(buf);
++}
++
++static void save_keychain_locked(void) {
++    if (!s_keychain_dict) return;
++    char path[PATH_MAX], tmp_path[PATH_MAX];
++    if (!get_store_path(path, sizeof(path))) return;
++    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path) >= (int)sizeof(tmp_path)) return;
++
++    CFMutableDictionaryRef clean = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    CFDictionaryApplyFunction(s_keychain_dict, copy_plist_entry, clean);
++    CFDataRef data = CFPropertyListCreateData(kCFAllocatorDefault, clean, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
++    CFRelease(clean);
++    if (!data) return;
++
++    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++    if (fd >= 0) {
++        fchmod(fd, 0600);
++        FILE *fp = fdopen(fd, "wb");
++        if (fp) {
++            size_t len = (size_t)CFDataGetLength(data);
++            size_t wr = fwrite(CFDataGetBytePtr(data), 1, len, fp);
++            fclose(fp);
++            if (wr == len) {
++                rename(tmp_path, path);
++            } else {
++                remove(tmp_path);
++            }
++        } else {
++            close(fd);
++            remove(tmp_path);
++        }
++    }
++    CFRelease(data);
++}
++
++static CFStringRef copy_key_string(CFDictionaryRef dict) {
++    if (!dict) return (CFStringRef)CFRetain(CFSTR("default"));
+     const void *val = CFDictionaryGetValue(dict, kSecAttrAccount);
+     if (!val) val = CFDictionaryGetValue(dict, kSecAttrService);
+     if (!val) val = CFDictionaryGetValue(dict, kSecAttrApplicationTag);
+-    return val ? val : CFSTR("default");
++    if (!val) return (CFStringRef)CFRetain(CFSTR("default"));
++    if (CFGetTypeID(val) == CFStringGetTypeID()) {
++        return (CFStringRef)CFRetain(val);
++    }
++    if (CFGetTypeID(val) == CFDataGetTypeID()) {
++        CFDataRef d = (CFDataRef)val;
++        CFIndex n = CFDataGetLength(d);
++        const UInt8 *b = CFDataGetBytePtr(d);
++        CFMutableStringRef hex = CFStringCreateMutable(kCFAllocatorDefault, n * 2 + 5);
++        CFStringAppend(hex, CFSTR("data:"));
++        for (CFIndex i = 0; i < n; i++) {
++            CFStringAppendFormat(hex, NULL, CFSTR("%02x"), b[i]);
++        }
++        return hex;
++    }
++    return (CFStringRef)CFRetain(CFSTR("default"));
+ }
+ 
+ static const void *get_val(CFDictionaryRef dict) {
+@@ -29,6 +171,10 @@ static CFTypeRef format_keychain_item(CFDictionaryRef query, const void *k, cons
+     if (retAttrs && CFEqual(retAttrs, kCFBooleanTrue)) {
+         CFMutableDictionaryRef dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+         CFDictionarySetValue(dict, kSecAttrAccount, k);
++        const void *svc = query ? CFDictionaryGetValue(query, kSecAttrService) : NULL;
++        if (svc) CFDictionarySetValue(dict, kSecAttrService, svc);
++        const void *grp = query ? CFDictionaryGetValue(query, kSecAttrAccessGroup) : NULL;
++        CFDictionarySetValue(dict, kSecAttrAccessGroup, grp ? grp : CFSTR("ipa2mac.keychain"));
+         CFDictionarySetValue(dict, kSecValueData, v);
+         return dict;
+     }
+@@ -48,30 +194,29 @@ static CFTypeRef format_keychain_item(CFDictionaryRef query, const void *k, cons
+ 
+ static OSStatus shim_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+     pthread_mutex_lock(&s_keychain_lock);
+-    if (!s_keychain_dict) {
+-        s_keychain_dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+-    }
+-    const void *k = get_key(attributes);
++    load_keychain_locked();
++    CFStringRef k = copy_key_string(attributes);
+     const void *v = get_val(attributes);
+     CFDictionarySetValue(s_keychain_dict, k, v);
+-    if (result) *result = CFRetain(v);
++    save_keychain_locked();
++    if (result) *result = format_keychain_item(attributes, k, v);
++    CFRelease(k);
+     pthread_mutex_unlock(&s_keychain_lock);
+     return errSecSuccess;
+ }
+ 
+ static OSStatus shim_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+     pthread_mutex_lock(&s_keychain_lock);
+-    if (!s_keychain_dict) {
+-        pthread_mutex_unlock(&s_keychain_lock);
+-        return errSecItemNotFound;
+-    }
+-    const void *k = get_key(query);
++    load_keychain_locked();
++    CFStringRef k = copy_key_string(query);
+     const void *v = CFDictionaryGetValue(s_keychain_dict, k);
+     if (!v) {
++        CFRelease(k);
+         pthread_mutex_unlock(&s_keychain_lock);
+         return errSecItemNotFound;
+     }
+     CFTypeRef item = format_keychain_item(query, k, v);
++    CFRelease(k);
+     const void *limit = query ? CFDictionaryGetValue(query, kSecMatchLimit) : NULL;
+     if (limit && CFEqual(limit, kSecMatchLimitAll)) {
+         CFArrayRef arr = CFArrayCreate(kCFAllocatorDefault, &item, 1, &kCFTypeArrayCallBacks);
+@@ -79,28 +224,32 @@ static OSStatus shim_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *resul
+         item = arr;
+     }
+     if (result) *result = item;
++    else CFRelease(item);
+     pthread_mutex_unlock(&s_keychain_lock);
+     return errSecSuccess;
+ }
+ 
+ static OSStatus shim_SecItemDelete(CFDictionaryRef query) {
+     pthread_mutex_lock(&s_keychain_lock);
+-    if (s_keychain_dict) {
+-        const void *k = get_key(query);
++    load_keychain_locked();
++    CFStringRef k = copy_key_string(query);
++    if (CFDictionaryContainsKey(s_keychain_dict, k)) {
+         CFDictionaryRemoveValue(s_keychain_dict, k);
++        save_keychain_locked();
+     }
++    CFRelease(k);
+     pthread_mutex_unlock(&s_keychain_lock);
+     return errSecSuccess;
+ }
+ 
+ static OSStatus shim_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
+     pthread_mutex_lock(&s_keychain_lock);
+-    if (!s_keychain_dict) {
+-        s_keychain_dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+-    }
+-    const void *k = get_key(query);
++    load_keychain_locked();
++    CFStringRef k = copy_key_string(query);
+     const void *v = get_val(attributesToUpdate);
+     CFDictionarySetValue(s_keychain_dict, k, v);
++    save_keychain_locked();
++    CFRelease(k);
+     pthread_mutex_unlock(&s_keychain_lock);
+     return errSecSuccess;
+ }
